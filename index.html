@@ -1342,11 +1342,29 @@ const Net = (() => {
   let heartbeatInterval = null;
   let reconnectAttempts = 0;
 
-  // Config ICE: STUN públicos do Google + TURN público (Open Relay Project)
-  // O TURN é o "plano B" quando a conexão direta P2P falha por NAT restritivo
-  // (redes corporativas, algumas operadoras móveis, etc.) — sem ele, dois
-  // jogadores em redes diferentes podem simplesmente não conseguir se conectar.
-  const ICE_CONFIG = {
+  // ============================================================================
+  // ⚠️ CONEXÃO ENTRE REDES DIFERENTES — CONFIGURAÇÃO TURN (LEIA O README) ⚠️
+  // ============================================================================
+  // Para dois jogadores em redes/operadoras diferentes se conectarem apenas com
+  // o código da sala, é necessário um servidor TURN (retransmissor). Sem ele,
+  // a conexão direta às vezes falha silenciosamente (fica "carregando" e depois
+  // dá tempo esgotado) porque o NAT de uma das redes bloqueia o caminho direto.
+  //
+  // Por padrão, este arquivo já tenta usar um TURN público gratuito sem
+  // cadastro — mas serviços públicos e anônimos como esse ficam sobrecarregados
+  // e podem falhar sem aviso. Para ter uma sala confiável de verdade, crie sua
+  // própria conta gratuita (2 minutos, sem cartão) e preencha os dois campos
+  // abaixo — veja o passo a passo completo no README.md.
+  const TURN_CONFIG = {
+    meteredAppName: '',   // ex: 'meu-app-de-rpg' (o "Domínio" mostrado no seu painel Metered)
+    meteredApiKey: ''     // ex: '56c193debb416385ade8d9a77e277ea33c0f...'
+  };
+  // ============================================================================
+
+  // Config ICE de reserva: STUN públicos do Google + TURN público sem cadastro.
+  // Usada automaticamente se TURN_CONFIG acima não for preenchido, ou se a busca
+  // por credenciais Metered falhar por qualquer motivo (rede lenta, etc.).
+  const FALLBACK_ICE_CONFIG = {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
@@ -1358,9 +1376,46 @@ const Net = (() => {
     ]
   };
 
+  let cachedIceConfig = null;
+  let cachedAt = 0;
+  async function resolveIceConfig(){
+    // Reaproveita a config já buscada nos últimos 20 minutos (credenciais Metered
+    // costumam ter validade de várias horas — não precisa buscar toda hora).
+    if(cachedIceConfig && (Date.now() - cachedAt) < 20*60*1000) return cachedIceConfig;
+
+    if(TURN_CONFIG.meteredAppName && TURN_CONFIG.meteredApiKey){
+      try{
+        const url = `https://${TURN_CONFIG.meteredAppName}.metered.live/api/v1/turn/credentials?apiKey=${TURN_CONFIG.meteredApiKey}`;
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 6000);
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(t);
+        if(res.ok){
+          const iceServers = await res.json();
+          if(Array.isArray(iceServers) && iceServers.length){
+            console.log('[ICE] usando credenciais TURN da conta Metered configurada.');
+            cachedIceConfig = { iceServers: [
+              { urls: 'stun:stun.l.google.com:19302' },
+              { urls: 'stun:stun1.l.google.com:19302' },
+              ...iceServers
+            ]};
+            cachedAt = Date.now();
+            return cachedIceConfig;
+          }
+        }
+        console.warn('[ICE] resposta inesperada da API Metered, usando config de reserva.');
+      }catch(err){
+        console.warn('[ICE] falha ao buscar credenciais Metered, usando config de reserva.', err);
+      }
+    }
+    cachedIceConfig = FALLBACK_ICE_CONFIG;
+    cachedAt = Date.now();
+    return cachedIceConfig;
+  }
+
   function createHost(roomCode){
-    return new Promise((resolve, reject) => {
-      const peer = new Peer(PREFIX + roomCode, { debug:2, config: ICE_CONFIG });
+    return resolveIceConfig().then(iceConfig => new Promise((resolve, reject) => {
+      const peer = new Peer(PREFIX + roomCode, { debug:2, config: iceConfig });
       peer.on('open', id => { State.peer = peer; State.isHost = true; resolve(peer); });
       peer.on('connection', conn => handleIncomingConnection(conn));
       peer.on('error', err => {
@@ -1369,12 +1424,12 @@ const Net = (() => {
         else reject(err);
       });
       peer.on('disconnected', () => console.warn('[host] desconectado do broker de sinalização'));
-    });
+    }));
   }
 
   function joinHost(roomCode, onFail){
-    return new Promise((resolve, reject) => {
-      const peer = new Peer({ debug:2, config: ICE_CONFIG });
+    return resolveIceConfig().then(iceConfig => new Promise((resolve, reject) => {
+      const peer = new Peer({ debug:2, config: iceConfig });
       peer.on('open', () => {
         State.peer = peer;
         const conn = peer.connect(PREFIX + roomCode, { reliable:true });
@@ -1399,7 +1454,7 @@ const Net = (() => {
           if(!settled) reject(new Error('Erro na conexão de dados: ' + (err.message||err.type||err)));
         });
         setTimeout(()=>{
-          if(!settled) reject(new Error('Tempo esgotado (sala não respondeu — verifique se o código está correto, se o Mestre continua com a página aberta, e se sua conexão de internet está estável).'));
+          if(!settled) reject(new Error('Tempo esgotado (sala não respondeu — verifique se o código está correto, se o Mestre continua com a página aberta, e se sua conexão de internet está estável). Se isso continuar acontecendo com jogadores de outras redes, veja a seção de TURN no README.'));
         }, 17000);
       });
       peer.on('error', err => {
@@ -1408,7 +1463,7 @@ const Net = (() => {
         else if(err.type === 'network') reject(new Error('Falha de rede ao contatar o servidor de sinalização (network).'));
         else reject(new Error('Erro de conexão: ' + err.type));
       });
-    });
+    }));
   }
 
   function handleIncomingConnection(conn){
@@ -2691,7 +2746,18 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btn-join').disabled = true;
     document.getElementById('join-hint').textContent = '';
     try{
-      const conn = await Net.joinHost(code);
+      let conn;
+      try{
+        conn = await Net.joinHost(code);
+      }catch(firstErr){
+        // Falhas de conexão (timeout, erro de dados) costumam ser transitórias —
+        // tenta mais uma vez automaticamente com um Peer novo antes de desistir.
+        // Erros de "código errado/sala fechada" não são reprocessados.
+        const isRetryable = !/não encontrada|em uso/i.test(firstErr.message || '');
+        if(!isRetryable) throw firstErr;
+        document.getElementById('join-hint').textContent = 'Primeira tentativa falhou, tentando novamente...';
+        conn = await Net.joinHost(code);
+      }
       State.roomCode = code;
       conn.send(JSON.stringify({type:'join', player: State.me}));
     }catch(err){
